@@ -15,7 +15,7 @@ using System.Windows.Controls;
 
 namespace GameVaultRemote
 {
-    public class InstallInfo { public string Dir { get; set; } public string Exe { get; set; } }
+    public class InstallInfo { public string Dir { get; set; } public string Exe { get; set; } public List<string> Dlc { get; set; } = new List<string>(); }
 
     public class GameVaultRemote : LibraryPlugin
     {
@@ -153,11 +153,11 @@ namespace GameVaultRemote
                 .ThenByDescending(f => new FileInfo(f).Length)
                 .FirstOrDefault();
 
-        private void Register(Game game, string dir, string launchRel, Action<GameInstalledEventArgs> done)
+        private void Register(Game game, string dir, string launchRel, Action<GameInstalledEventArgs> done, List<string> dlc = null)
         {
             var exe = !string.IsNullOrEmpty(launchRel) && File.Exists(Path.Combine(dir, launchRel))
                 ? Path.Combine(dir, launchRel) : PickExecutable(dir);
-            installs[game.GameId] = new InstallInfo { Dir = dir, Exe = exe };
+            installs[game.GameId] = new InstallInfo { Dir = dir, Exe = exe, Dlc = dlc ?? new List<string>() };
             SaveInstalls();
             done(new GameInstalledEventArgs { InstalledInfo = new GameInstallationData { InstallDirectory = dir } });
         }
@@ -262,8 +262,10 @@ namespace GameVaultRemote
                     var gv = api.GetGameAsync(game.GameId, ct).GetAwaiter().GetResult();
                     if (gv.versions.Count > 0 && gv.versions.All(v => v.type.StartsWith("LINUX")))
                         throw new Exception("This game is Linux-only and can't be installed on Windows.");
-                    var ver = new[] { "WINDOWS_PORTABLE", "WINDOWS_SOFTWARE", "UNDETECTABLE", "WINDOWS_SETUP" }
-                        .Select(t => gv.versions.FirstOrDefault(v => v.type == t)).FirstOrDefault(v => v != null)
+                    // The server lists versions newest first (its own default is the first one). Take the newest
+                    // one that runs on Windows; the type only decides how it is installed. Ranking by type first
+                    // gave an older portable build instead of a newer setup.
+                    var ver = gv.versions.FirstOrDefault(v => v.type != null && !v.type.StartsWith("LINUX"))
                         ?? throw new Exception("No installable version. Server versions: "
                             + (gv.versions.Count == 0 ? "none" : string.Join(", ", gv.versions.Select(v => v.type))) + ".");
                     setup = ver.type == "WINDOWS_SETUP";
@@ -300,23 +302,62 @@ namespace GameVaultRemote
             });
         }
 
+        // GOG installer sets keep DLC installers in a "DLC" folder (and extras such as soundtracks in "Bonus").
+        private static bool InFolder(string dir, string file, string folder) =>
+            Path.GetDirectoryName(file).Substring(Math.Min(dir.Length, Path.GetDirectoryName(file).Length))
+                .Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries)
+                .Any(part => part.Equals(folder, StringComparison.OrdinalIgnoreCase));
+
+        // The game's own installer: never one from DLC or Bonus, setup/install names first, shallowest first.
+        internal static string PickInstaller(string dir) =>
+            Directory.GetFiles(dir, "*.exe", SearchOption.AllDirectories)
+                .Where(f => !InFolder(dir, f, "DLC") && !InFolder(dir, f, "Bonus"))
+                .OrderBy(f => System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(f), "setup|install", System.Text.RegularExpressions.RegexOptions.IgnoreCase) ? 0 : 1)
+                .ThenBy(f => f.Count(c => c == Path.DirectorySeparatorChar))
+                .FirstOrDefault();
+
         private void FinishSetup(Game game, string dir, GvMeta meta, Action<GameInstalledEventArgs> done)
         {
             var rel = meta?.installer_executable;
             var installer = !string.IsNullOrEmpty(rel) && File.Exists(Path.Combine(dir, rel)) ? Path.Combine(dir, rel)
-                : Directory.GetFiles(dir, "*.exe", SearchOption.AllDirectories)
-                    .OrderBy(f => System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(f), "setup|install", System.Text.RegularExpressions.RegexOptions.IgnoreCase) ? 0 : 1).FirstOrDefault();
+                : PickInstaller(dir)
+                  ?? Directory.GetFiles(dir, "*.exe", SearchOption.AllDirectories).FirstOrDefault();
             if (installer == null)
             {
                 PlayniteApi.Dialogs.ShowErrorMessage("No installer .exe found in the download.", "GameVault install failed");
                 return;
             }
 
+            // DLC installers shipped with the game, in the order of their names.
+            var dlc = Directory.GetFiles(dir, "*.exe", SearchOption.AllDirectories)
+                .Where(f => InFolder(dir, f, "DLC") && !f.Equals(installer, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase).ToList();
+
             // Pre-select <InstallRoot>\<Name> as the target (/DIR is honoured by Inno Setup; other installers ignore it).
-            // Waiting happens off the UI thread so Playnite stays usable while the installer runs.
+            // Waiting happens off the UI thread so Playnite stays usable while the installers run.
             var target = Path.Combine(settings.Settings.InstallRoot, Paths.Safe(game.Name));
-            var proc = Process.Start(new ProcessStartInfo(installer) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(installer), Arguments = "/DIR=\"" + target + "\"" });
-            Task.Run(() => proc?.WaitForExit()).ContinueWith(_ => PlayniteApi.MainView.UIDispatcher.Invoke(() =>
+            var args = "/DIR=\"" + target + "\"";
+            var ran = new List<string>();
+
+            Task.Run(() =>
+            {
+                Process.Start(new ProcessStartInfo(installer) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(installer), Arguments = args })?.WaitForExit();
+                if (dlc.Count == 0) return;
+
+                // Ask once, on the UI thread, then run the DLC installers one after the other into the same folder.
+                var yes = false;
+                PlayniteApi.MainView.UIDispatcher.Invoke(() => { yes = PlayniteApi.Dialogs.ShowMessage(
+                    "This download also has " + dlc.Count + " DLC installer(s):\n\n" + string.Join("\n", dlc.Select(Path.GetFileName))
+                    + "\n\nInstall them now? Each one starts after the previous one is closed.",
+                    "GameVault", System.Windows.MessageBoxButton.YesNo, System.Windows.MessageBoxImage.Question) == System.Windows.MessageBoxResult.Yes; });
+                if (!yes) return;
+
+                foreach (var d in dlc)
+                {
+                    Process.Start(new ProcessStartInfo(d) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(d), Arguments = args })?.WaitForExit();
+                    ran.Add(Path.GetFileName(d));
+                }
+            }).ContinueWith(_ => PlayniteApi.MainView.UIDispatcher.Invoke(() =>
             {
                 try { Directory.Delete(dir, true); } catch { /* leftover installer files are harmless */ }
                 // Bind by searching the target folder; only ask the user if the installer ignored /DIR.
@@ -326,7 +367,7 @@ namespace GameVaultRemote
                     PlayniteApi.Dialogs.ShowMessage("Couldn't find the game in " + target + ". Choose the folder it was installed to.", "GameVault");
                     found = PlayniteApi.Dialogs.SelectFolder();
                 }
-                if (!string.IsNullOrEmpty(found)) Register(game, found, meta?.launch_executable, done);
+                if (!string.IsNullOrEmpty(found)) Register(game, found, meta?.launch_executable, done, ran);
             }));
         }
 
