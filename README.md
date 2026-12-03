@@ -7,7 +7,9 @@ A [Playnite](https://playnite.link) library plugin that imports your [GameVault]
 - Login with username/password or SSO
 - Installs portable, software and setup-type games (extracts .zip/.tar/.7z, runs the installer, binds the install folder)
 - Always installs the newest version the server has for a game (setup, portable or software; Linux-only versions are skipped)
-- Setup games: runs the game's own installer, then offers to run the installers found in the download's `DLC` folder (soundtracks in `Bonus` are ignored); the DLC installers that were run are recorded per game
+- Setup games: after the download, a checklist lists every installer in it (the game, `DLC` installers, extras). Install ticks only the game; the ticked ones run one after the other into the same folder; the DLC installers that were run are recorded per game
+- Right-click an installed game, "Install DLC / extra installers from GameVault...": downloads the setup set again and shows the checklist with everything except the game ticked
+- Version order is decided by the plugin (highest version number wins), because the server's list order is not reliable
 - Background installs with notifications; Linux games are tagged as Linux
 
 ## Setup

@@ -25,6 +25,7 @@ namespace GameVaultRemote
         private Dictionary<string, InstallInfo> installs;
 
         public override Guid Id { get; } = Guid.Parse("5d1c7a52-3b0e-4f6e-9a47-2c8f0d6b91e3");
+        private static readonly ILogger log = LogManager.GetLogger();
         public override string Name => "GameVault";
         // Shown in Playnite's "Update" menu and sidebar; icon.png sits next to the dll.
         public override string LibraryIcon => Path.Combine(Path.GetDirectoryName(typeof(GameVaultRemote).Assembly.Location), "icon.png");
@@ -157,7 +158,8 @@ namespace GameVaultRemote
         {
             var exe = !string.IsNullOrEmpty(launchRel) && File.Exists(Path.Combine(dir, launchRel))
                 ? Path.Combine(dir, launchRel) : PickExecutable(dir);
-            installs[game.GameId] = new InstallInfo { Dir = dir, Exe = exe, Dlc = dlc ?? new List<string>() };
+            var known = installs.TryGetValue(game.GameId, out var old) ? old.Dlc : new List<string>();
+            installs[game.GameId] = new InstallInfo { Dir = dir, Exe = exe, Dlc = known.Union(dlc ?? new List<string>()).ToList() };
             SaveInstalls();
             done(new GameInstalledEventArgs { InstalledInfo = new GameInstallationData { InstallDirectory = dir } });
         }
@@ -243,7 +245,7 @@ namespace GameVaultRemote
 
         // Install runs in the background: Playnite stays usable and progress shows as a notification.
         // Cancelling the install in Playnite disposes the controller, which cancels ct.
-        internal void Install(Game game, Action<GameInstalledEventArgs> done, CancellationToken ct)
+        internal void Install(Game game, Action<GameInstalledEventArgs> done, CancellationToken ct, bool extras = false)
         {
             var nid = "gamevault-install-" + game.GameId;
             void Notify(string msg, NotificationType t = NotificationType.Info) => OnUi(() =>
@@ -265,10 +267,14 @@ namespace GameVaultRemote
                     // The server lists versions newest first (its own default is the first one). Take the newest
                     // one that runs on Windows; the type only decides how it is installed. Ranking by type first
                     // gave an older portable build instead of a newer setup.
-                    var ver = gv.versions.FirstOrDefault(v => v.type != null && !v.type.StartsWith("LINUX"))
+                    // The server's list order is not reliable (it listed v1.0.0 before v1.1.638), so sort newest first here.
+                    var newest = gv.versions.OrderByDescending(v => v.version, new VersionComparer()).ThenByDescending(v => v.id).ToList();
+                    var ver = (extras ? newest.FirstOrDefault(v => v.type == "WINDOWS_SETUP")
+                                      : newest.FirstOrDefault(v => v.type != null && !v.type.StartsWith("LINUX")))
                         ?? throw new Exception("No installable version. Server versions: "
                             + (gv.versions.Count == 0 ? "none" : string.Join(", ", gv.versions.Select(v => v.type))) + ".");
                     setup = ver.type == "WINDOWS_SETUP";
+                    log.Info("GameVault install of " + game.Name + ": versions [" + string.Join(", ", gv.versions.Select(v => v.id + " " + v.version + " " + v.type)) + "], chose " + ver.id + " " + ver.version + " " + ver.type);
                     meta = gv.metadata;
 
                     Notify("Downloading " + game.Name + "...");
@@ -292,7 +298,7 @@ namespace GameVaultRemote
                 OnUi(() =>
                 {
                     PlayniteApi.Notifications.Remove(nid);
-                    if (setup) FinishSetup(game, dir, meta, done);
+                    if (setup) FinishSetup(game, dir, meta, done, extras);
                     else
                     {
                         Register(game, dir, meta?.launch_executable, done);
@@ -316,7 +322,7 @@ namespace GameVaultRemote
                 .ThenBy(f => f.Count(c => c == Path.DirectorySeparatorChar))
                 .FirstOrDefault();
 
-        private void FinishSetup(Game game, string dir, GvMeta meta, Action<GameInstalledEventArgs> done)
+        private void FinishSetup(Game game, string dir, GvMeta meta, Action<GameInstalledEventArgs> done, bool extras = false)
         {
             var rel = meta?.installer_executable;
             var installer = !string.IsNullOrEmpty(rel) && File.Exists(Path.Combine(dir, rel)) ? Path.Combine(dir, rel)
@@ -328,34 +334,31 @@ namespace GameVaultRemote
                 return;
             }
 
-            // DLC installers shipped with the game, in the order of their names.
-            var dlc = Directory.GetFiles(dir, "*.exe", SearchOption.AllDirectories)
-                .Where(f => InFolder(dir, f, "DLC") && !f.Equals(installer, StringComparison.OrdinalIgnoreCase))
+            // Every .exe in the download is a candidate: the game's own installer first, then the rest by name (DLC, extras).
+            var all = Directory.GetFiles(dir, "*.exe", SearchOption.AllDirectories)
+                .Where(f => !f.Equals(installer, StringComparison.OrdinalIgnoreCase))
                 .OrderBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase).ToList();
+            all.Insert(0, installer);
+
+            // Let the user pick which ones to run; with several installers this also allows "DLC only".
+            log.Info("GameVault installers found: " + string.Join(", ", all.Select(f => f.Substring(dir.Length))));
+            var chosen = all.Count == 1 ? all : ChooseInstallers(dir, installer, all, extras);
 
             // Pre-select <InstallRoot>\<Name> as the target (/DIR is honoured by Inno Setup; other installers ignore it).
             // Waiting happens off the UI thread so Playnite stays usable while the installers run.
-            var target = Path.Combine(settings.Settings.InstallRoot, Paths.Safe(game.Name));
+            var target = installs.TryGetValue(game.GameId, out var cur) ? cur.Dir : Path.Combine(settings.Settings.InstallRoot, Paths.Safe(game.Name));
             var args = "/DIR=\"" + target + "\"";
             var ran = new List<string>();
 
+            if (chosen.Count == 0) { try { Directory.Delete(dir, true); } catch { } return; }
+
             Task.Run(() =>
             {
-                Process.Start(new ProcessStartInfo(installer) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(installer), Arguments = args })?.WaitForExit();
-                if (dlc.Count == 0) return;
-
-                // Ask once, on the UI thread, then run the DLC installers one after the other into the same folder.
-                var yes = false;
-                PlayniteApi.MainView.UIDispatcher.Invoke(() => { yes = PlayniteApi.Dialogs.ShowMessage(
-                    "This download also has " + dlc.Count + " DLC installer(s):\n\n" + string.Join("\n", dlc.Select(Path.GetFileName))
-                    + "\n\nInstall them now? Each one starts after the previous one is closed.",
-                    "GameVault", System.Windows.MessageBoxButton.YesNo, System.Windows.MessageBoxImage.Question) == System.Windows.MessageBoxResult.Yes; });
-                if (!yes) return;
-
-                foreach (var d in dlc)
+                // One after the other: each installer starts when the previous one is closed.
+                foreach (var f in chosen)
                 {
-                    Process.Start(new ProcessStartInfo(d) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(d), Arguments = args })?.WaitForExit();
-                    ran.Add(Path.GetFileName(d));
+                    Process.Start(new ProcessStartInfo(f) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(f), Arguments = args })?.WaitForExit();
+                    if (!f.Equals(installer, StringComparison.OrdinalIgnoreCase)) ran.Add(Path.GetFileName(f));
                 }
             }).ContinueWith(_ => PlayniteApi.MainView.UIDispatcher.Invoke(() =>
             {
@@ -369,6 +372,63 @@ namespace GameVaultRemote
                 }
                 if (!string.IsNullOrEmpty(found)) Register(game, found, meta?.launch_executable, done, ran);
             }));
+        }
+
+        // Normal install: only the game's own installer starts ticked (DLC is opt-in).
+        // The "Install DLC..." menu entry ticks everything except the game instead, see ChooseInstallers.
+        private static bool DefaultSelected(string file, string main) => file.Equals(main, StringComparison.OrdinalIgnoreCase);
+
+        // Modal checklist of the installers in the download; returns the ticked ones in their original order.
+        private List<string> ChooseInstallers(string dir, string main, List<string> all, bool extras)
+        {
+            var win = PlayniteApi.Dialogs.CreateWindow(new WindowCreationOptions { ShowMinimizeButton = false, ShowMaximizeButton = false });
+            win.Title = "GameVault: choose what to install";
+            win.Width = 560; win.Height = 420;
+            win.Owner = PlayniteApi.Dialogs.GetCurrentAppWindow();
+            win.WindowStartupLocation = System.Windows.WindowStartupLocation.CenterOwner;
+
+            var boxes = all.Select(f => new CheckBox
+            {
+                Content = f.Substring(dir.Length).TrimStart('\\', '/') + (f.Equals(main, StringComparison.OrdinalIgnoreCase) ? "  (game)" : ""),
+                IsChecked = extras ? !f.Equals(main, StringComparison.OrdinalIgnoreCase) : DefaultSelected(f, main),
+                Margin = new System.Windows.Thickness(0, 3, 0, 3)
+            }).ToList();
+            var list = new StackPanel();
+            boxes.ForEach(b => list.Children.Add(b));
+
+            var ok = false;
+            var install = new Button { Content = "Install", IsDefault = true, Padding = new System.Windows.Thickness(16, 4, 16, 4), Margin = new System.Windows.Thickness(0, 0, 8, 0) };
+            var cancel = new Button { Content = "Cancel", IsCancel = true, Padding = new System.Windows.Thickness(16, 4, 16, 4) };
+            install.Click += (s, e) => { ok = true; win.Close(); };
+            cancel.Click += (s, e) => win.Close();
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = System.Windows.HorizontalAlignment.Right, Margin = new System.Windows.Thickness(0, 10, 0, 0) };
+            buttons.Children.Add(install); buttons.Children.Add(cancel);
+
+            var header = new TextBlock
+            {
+                Text = "Tick the installers to run. They start one after the other, into the same folder. Untick the game itself to install only DLC.",
+                TextWrapping = System.Windows.TextWrapping.Wrap, Margin = new System.Windows.Thickness(0, 0, 0, 10)
+            };
+            var root = new DockPanel { Margin = new System.Windows.Thickness(14) };
+            DockPanel.SetDock(header, Dock.Top); DockPanel.SetDock(buttons, Dock.Bottom);
+            root.Children.Add(header); root.Children.Add(buttons);
+            root.Children.Add(new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+            win.Content = root;
+            win.ShowDialog();
+
+            return ok ? all.Where((f, i) => boxes[i].IsChecked == true).ToList() : new List<string>();
+        }
+
+        // Right-click entry for installed games: re-download the setup set and show the installer checklist (DLC, extras).
+        public override IEnumerable<GameMenuItem> GetGameMenuItems(GetGameMenuItemsArgs args)
+        {
+            if (args.Games.Count != 1 || args.Games[0].PluginId != Id || !args.Games[0].IsInstalled) yield break;
+            var g = args.Games[0];
+            yield return new GameMenuItem
+            {
+                Description = "Install DLC / extra installers from GameVault...",
+                Action = _ => Install(g, e => { }, CancellationToken.None, extras: true)
+            };
         }
 
         internal void Uninstall(Game game, Action<GameUninstalledEventArgs> done)
@@ -391,6 +451,24 @@ namespace GameVaultRemote
                     done(new GameUninstalledEventArgs());
                 });
             });
+        }
+    }
+
+    // Compares version strings by their numbers ("v1.1.638" > "v1.0.0", "1.10" > "1.9"). shortcut: ignores letters/pre-release tags.
+    internal class VersionComparer : IComparer<string>
+    {
+        private static long[] Nums(string s) => System.Text.RegularExpressions.Regex.Matches(s ?? "", @"\d+")
+            .Cast<System.Text.RegularExpressions.Match>().Select(m => long.TryParse(m.Value, out var n) ? n : 0).ToArray();
+
+        public int Compare(string a, string b)
+        {
+            long[] x = Nums(a), y = Nums(b);
+            for (var i = 0; i < Math.Max(x.Length, y.Length); i++)
+            {
+                var c = (i < x.Length ? x[i] : 0).CompareTo(i < y.Length ? y[i] : 0);
+                if (c != 0) return c;
+            }
+            return 0;
         }
     }
 
