@@ -1,0 +1,11 @@
+AddonId: 'GameVaultRemote_5d1c7a52-3b0e-4f6e-9a47-2c8f0d6b91e3'
+Packages:
+  - Version: 0.2
+    RequiredApiVersion: 6.12.0
+    ReleaseDate: 2026-12-03
+    PackageUrl: https://github.com/GuyliandeJong/gamevault-remote-playnite/releases/download/v0.2/GameVaultRemote_0.2.pext
+    Changelog:
+      - Install the newest version of a game (version order is decided by the plugin)
+      - Installer checklist for setup downloads (game, DLC, extras)
+      - Right-click entry to install DLC later
+      - Icons, background installs, 7z support, install folder picker
