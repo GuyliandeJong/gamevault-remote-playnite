@@ -14,5 +14,10 @@
       <Button DockPanel.Dock="Right" Content="Browse..." Click="Browse_Click" Padding="12,4" Margin="6,0,0,0" />
       <TextBox x:Name="Root" Text="{Binding Settings.InstallRoot, UpdateSourceTrigger=PropertyChanged}" />
     </DockPanel>
+    <TextBlock Text="Download folder (temporary files; empty = install folder)" />
+    <DockPanel Margin="0,2,0,10">
+      <Button DockPanel.Dock="Right" Content="Browse..." Click="BrowseDownload_Click" Padding="12,4" Margin="6,0,0,0" />
+      <TextBox x:Name="Download" Text="{Binding Settings.DownloadRoot, UpdateSourceTrigger=PropertyChanged}" />
+    </DockPanel>
   </StackPanel>
 </UserControl>

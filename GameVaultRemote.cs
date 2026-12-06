@@ -257,7 +257,10 @@ namespace GameVaultRemote
             Task.Run(() =>
             {
                 GvMeta meta = null; string dir = null; var setup = false;
-                var tmp = Path.Combine(Path.GetTempPath(), "gv_" + game.GameId + ".tmp");
+                // Download next to the install folder, not into %TEMP% (usually C:, which fills up with multi-GB games).
+                var dlRoot = string.IsNullOrWhiteSpace(settings.Settings.DownloadRoot) ? settings.Settings.InstallRoot : settings.Settings.DownloadRoot;
+                Directory.CreateDirectory(dlRoot);
+                var tmp = Path.Combine(dlRoot, "gv_" + game.GameId + ".tmp");
                 try
                 {
                     Notify("Fetching info for " + game.Name + "...");

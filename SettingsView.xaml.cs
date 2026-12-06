@@ -14,6 +14,12 @@ namespace GameVaultRemote
             if (!string.IsNullOrEmpty(dir)) Root.Text = dir; // typing in the box still works too
         }
 
+        private void BrowseDownload_Click(object sender, RoutedEventArgs e)
+        {
+            var dir = playnite.Dialogs.SelectFolder();
+            if (!string.IsNullOrEmpty(dir)) Download.Text = dir;
+        }
+
         private void Sso_Click(object sender, RoutedEventArgs e)
         {
             try

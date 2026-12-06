@@ -13,6 +13,8 @@ namespace GameVaultRemote
         public string ServerUrl { get; set; } = "";
         public string Username { get; set; } = "";
         public string InstallRoot { get; set; } = "";
+        // Where the archive is downloaded before unpacking; empty = the install folder.
+        public string DownloadRoot { get; set; } = "";
 
         // ServerUrl with whitespace/trailing slash removed and https:// added if the scheme was forgotten.
         [DontSerialize]
