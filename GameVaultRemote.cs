@@ -260,7 +260,7 @@ namespace GameVaultRemote
                 // Download next to the install folder, not into %TEMP% (usually C:, which fills up with multi-GB games).
                 var dlRoot = string.IsNullOrWhiteSpace(settings.Settings.DownloadRoot) ? settings.Settings.InstallRoot : settings.Settings.DownloadRoot;
                 Directory.CreateDirectory(dlRoot);
-                var tmp = Path.Combine(dlRoot, "gv_" + game.GameId + ".tmp");
+                string tmp = null;
                 try
                 {
                     Notify("Fetching info for " + game.Name + "...");
@@ -280,7 +280,10 @@ namespace GameVaultRemote
                     log.Info("GameVault install of " + game.Name + ": versions [" + string.Join(", ", gv.versions.Select(v => v.id + " " + v.version + " " + v.type)) + "], chose " + ver.id + " " + ver.version + " " + ver.type);
                     meta = gv.metadata;
 
-                    Notify("Downloading " + game.Name + "...");
+                    // The version id is in the name so a partial file is never resumed against a different version.
+                    // An interrupted download stays on disk and is resumed by the next install; it is deleted after unpacking.
+                    tmp = Path.Combine(dlRoot, "gv_" + game.GameId + "_" + ver.id + ".tmp");
+                    Notify((File.Exists(tmp) ? "Resuming download of " : "Downloading ") + game.Name + "...");
                     var last = DateTime.UtcNow;
                     api.DownloadAsync(game.GameId, ver.id, tmp, f =>
                     {
@@ -292,11 +295,11 @@ namespace GameVaultRemote
                     Notify("Extracting " + game.Name + "...");
                     // Setup games unpack into a temporary "_setup" folder that is deleted after the installer finishes.
                     dir = Path.Combine(settings.Settings.InstallRoot, Paths.Safe(game.Name) + (setup ? "_setup" : ""));
-                    Unpack(tmp, dir, ct);
+                    try { Unpack(tmp, dir, ct); }
+                    finally { if (File.Exists(tmp)) File.Delete(tmp); } // unpacked or broken: either way don't resume it
                 }
                 catch (OperationCanceledException) { OnUi(() => PlayniteApi.Notifications.Remove(nid)); return; }
                 catch (Exception e) { Notify("GameVault install of " + game.Name + " failed: " + e.Message, NotificationType.Error); return; }
-                finally { if (File.Exists(tmp)) File.Delete(tmp); }
 
                 OnUi(() =>
                 {

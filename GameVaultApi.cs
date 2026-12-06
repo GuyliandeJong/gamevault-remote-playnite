@@ -2,6 +2,7 @@ using Playnite.SDK.Data;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -110,15 +111,22 @@ namespace GameVaultRemote
 
         public async Task DownloadAsync(string gameId, int versionId, string destFile, Action<double> progress, CancellationToken ct)
         {
-            using (var r = await http.SendAsync(await Authed($"game/{gameId}/versions/{versionId}", ct), HttpCompletionOption.ResponseHeadersRead, ct))
+            // Continue a partial file with a Range request. shortcut: no checksum of the existing part, trusts the file name (game + version).
+            long have = File.Exists(destFile) ? new FileInfo(destFile).Length : 0;
+            var req = await Authed($"game/{gameId}/versions/{versionId}", ct);
+            if (have > 0) req.Headers.Range = new RangeHeaderValue(have, null);
+            using (var r = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct))
             {
+                if (r.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable) return; // already complete
                 r.EnsureSuccessStatusCode();
-                var total = r.Content.Headers.ContentLength ?? 0;
+                var resumed = r.StatusCode == HttpStatusCode.PartialContent; // plain 200 = server ignored Range, start over
+                if (!resumed) have = 0;
+                var total = (r.Content.Headers.ContentLength ?? 0) + have;
                 using (var src = await r.Content.ReadAsStreamAsync())
-                using (var dst = File.Create(destFile))
+                using (var dst = new FileStream(destFile, resumed ? FileMode.Append : FileMode.Create, FileAccess.Write))
                 {
                     var buf = new byte[81920];
-                    long done = 0; int n;
+                    long done = have; int n;
                     while ((n = await src.ReadAsync(buf, 0, buf.Length, ct)) > 0)
                     {
                         await dst.WriteAsync(buf, 0, n, ct);
